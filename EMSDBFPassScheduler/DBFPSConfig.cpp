@@ -47,6 +47,21 @@ static std::string _GetElementText( xercesc::DOMDocument* doc, const char* tagNa
     return "";
 }
 
+// "true"/"false", "1"/"0", "yes"/"no" in any case, surrounding whitespace
+// ignored. Anything else keeps bDefault.
+static bool _ParseBool( const std::string& val, bool bDefault )
+{
+    const char* szWhitespace = " \t\r\n";
+    const size_t nStart = val.find_first_not_of( szWhitespace );
+    if ( nStart == std::string::npos ) return bDefault;
+    const size_t nEnd = val.find_last_not_of( szWhitespace );
+    const std::string s = val.substr( nStart, nEnd - nStart + 1 );
+
+    if ( 0 == _stricmp( s.c_str(), "true" ) || s == "1" || 0 == _stricmp( s.c_str(), "yes" ) ) return true;
+    if ( 0 == _stricmp( s.c_str(), "false" ) || s == "0" || 0 == _stricmp( s.c_str(), "no" ) ) return false;
+    return bDefault;
+}
+
 // ---------------------------------------------------------------------------
 // Path helpers
 // ---------------------------------------------------------------------------
@@ -84,6 +99,9 @@ CDBFPSConfig::CDBFPSConfig()
     // and never overwrites, so without a retention limit the file grows forever.
     , m_ulTraceRetentionDays( 7 )
     , m_tLastTracePrune( 0 )
+    , m_bPlateArbitration( true )
+    , m_dHandoverMarginDeg( 5.0 )
+    , m_bWriteNullOnlyRecords( false )
 {
 }
 
@@ -217,6 +235,21 @@ EMS_RESULT CDBFPSConfig::_Parse( const char* path )
                     n = (long) DBF_MAX_SATELLITES;
                 m_ulMaxSatellites = (unsigned long) n;
             }
+
+            val = _GetElementText( doc, "PlateArbitration" );
+            if ( !val.empty() ) m_bPlateArbitration = _ParseBool( val, m_bPlateArbitration );
+
+            // Negative would mean "prefer to leave the satellite where it was
+            // even when it is worse there", which is never wanted.
+            val = _GetElementText( doc, "HandoverMarginDeg" );
+            if ( !val.empty() )
+            {
+                double d = atof( val.c_str() );
+                if ( d >= 0.0 ) m_dHandoverMarginDeg = d;
+            }
+
+            val = _GetElementText( doc, "WriteNullOnlyRecords" );
+            if ( !val.empty() ) m_bWriteNullOnlyRecords = _ParseBool( val, m_bWriteNullOnlyRecords );
 
             m_bLoaded = true;
         }

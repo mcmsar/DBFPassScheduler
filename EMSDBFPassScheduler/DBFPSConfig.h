@@ -66,6 +66,31 @@ public:
     // satellites are the ones kept.
     unsigned long MaxSatellites() const { return m_ulMaxSatellites; }
 
+    // Multi-plate coordination, from <Scheduling> in DBFPSConfig.xml.
+    //
+    // PlateArbitration: every second, give each satellite to exactly one
+    // combiner -- the one whose plate sees it nearest boresight -- instead of
+    // letting every plate whose window contains it schedule it. Off reproduces
+    // the old behaviour, where plates are scheduled independently and a
+    // satellite in two plates' windows is tracked (and detected) twice. With a
+    // single plate it makes no difference unless two combiners share a
+    // constellation.
+    bool   PlateArbitration() const { return m_bPlateArbitration; }
+
+    // HandoverMarginDeg: how much better (in plate elevation, i.e. degrees
+    // nearer boresight) another plate must be before a satellite is moved off
+    // the plate that had it the previous second. Stops a satellite on a sector
+    // boundary flipping between plates every second.
+    double HandoverMarginDeg() const { return m_dHandoverMarginDeg; }
+
+    // WriteNullOnlyRecords: also write a record, flagged with
+    // DBF_PASSREC_NULL_ONLY in wProcessID, for every satellite a combiner can see
+    // but does not own, so the collector can null it instead of beamforming it.
+    // MUST stay off until every collector reading the files understands the
+    // flag: an older collector treats these as ordinary records, forms beams on
+    // them, and produces exactly the cross-plate duplicates arbitration removes.
+    bool   WriteNullOnlyRecords() const { return m_bWriteNullOnlyRecords; }
+
 private:
     CDBFPSConfig();
     CDBFPSConfig( const CDBFPSConfig& );
@@ -93,6 +118,9 @@ private:
     unsigned long m_ulMaxSatellites;
     unsigned long m_ulTraceRetentionDays;
     time_t        m_tLastTracePrune;
+    bool          m_bPlateArbitration;
+    double        m_dHandoverMarginDeg;
+    bool          m_bWriteNullOnlyRecords;
 };
 
 #endif // INC_DBFPSCONFIG

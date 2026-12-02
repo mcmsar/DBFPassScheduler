@@ -64,6 +64,7 @@ CEMSDBFDataMgr::CEMSDBFDataMgr()
 	m_lpPassFileBIN  = NULL;
 	m_lpPassFileCSV  = NULL;
 	m_nCurrentHour   = -1;
+	m_nBinHour       = -1;
 	m_wCellNumber = 0;
 }
 
@@ -94,6 +95,7 @@ CEMSDBFDataMgr::Reset()
 		}
 
 		m_nCurrentHour = -1;
+		m_nBinHour     = -1;
 	}
 	catch( ... )
 	{
@@ -186,27 +188,40 @@ void CEMSDBFDataMgr::Initialize()
 
 /********************************************************************/
 
+// Opens (truncating) both of this combiner's files for nHour: CSV\TSIDBFPass-<h>.csv
+// and BIN\TSIDBFPass-<h>.bin.
+//
+// The BIN used to be opened only by WritePassSchedule, on the first record of the
+// hour. The file names are reused every day, so an hour in which this combiner
+// had no records kept YESTERDAY's file, and the collector read yesterday's
+// satellites for it. With plate arbitration a combiner can easily own nothing for
+// an hour (a plate facing away from the constellation), so every hour's BIN is now
+// truncated as soon as the hour starts, records or not; an empty file reads as
+// "nothing scheduled".
 void
 CEMSDBFDataMgr::EnsureHourFileOpen( int nHour, const std::string& szCombinerIP )
 {
-	if ( m_nCurrentHour == nHour && m_lpPassFileCSV )
+	if ( m_nCurrentHour == nHour && m_lpPassFileCSV && m_nBinHour == nHour && m_lpPassFileBIN )
 		return;
-
-	if ( m_lpPassFileCSV )
-	{
-		fflush( m_lpPassFileCSV );
-		fclose( m_lpPassFileCSV );
-		m_lpPassFileCSV = NULL;
-	}
 
 	TCHAR szFileName[256];
 	TCHAR szFileSpec[256];
-	_stprintf( szFileName, TEXT( "\\CSV\\TSIDBFPass-%ld.csv" ), nHour );
-	lstrcpy( szFileSpec, szCombinerIP.c_str() );
-	lstrcat( szFileSpec, szFileName );
-	m_lpPassFileCSV = fopen( szFileSpec, "wt" );
-	m_nCurrentHour = nHour;
+
+	if ( !( m_nCurrentHour == nHour && m_lpPassFileCSV ) )
 	{
+		if ( m_lpPassFileCSV )
+		{
+			fflush( m_lpPassFileCSV );
+			fclose( m_lpPassFileCSV );
+			m_lpPassFileCSV = NULL;
+		}
+
+		_stprintf( szFileName, TEXT( "\\CSV\\TSIDBFPass-%ld.csv" ), nHour );
+		lstrcpy( szFileSpec, szCombinerIP.c_str() );
+		lstrcat( szFileSpec, szFileName );
+		m_lpPassFileCSV = fopen( szFileSpec, "wt" );
+		m_nCurrentHour = nHour;
+
 		FILE* lpT = CDBFPSConfig::Instance().OpenTraceLog();
 		if ( lpT )
 		{
@@ -214,6 +229,35 @@ CEMSDBFDataMgr::EnsureHourFileOpen( int nHour, const std::string& szCombinerIP )
 				fprintf( lpT, "CSV opened: %s\n", szFileSpec );
 			else
 				fprintf( lpT, "CSV fopen failed: %s\n", szFileSpec );
+			fclose( lpT );
+		}
+	}
+
+	if ( !( m_nBinHour == nHour && m_lpPassFileBIN ) )
+	{
+		if ( m_lpPassFileBIN )
+		{
+			fflush( m_lpPassFileBIN );
+			fclose( m_lpPassFileBIN );
+			m_lpPassFileBIN = NULL;
+		}
+
+		_stprintf( szFileName, TEXT( "\\BIN\\TSIDBFPass-%ld.bin" ), nHour );
+		lstrcpy( szFileSpec, szCombinerIP.c_str() );
+		lstrcat( szFileSpec, szFileName );
+		m_lpPassFileBIN = fopen( szFileSpec, "wb" );
+		m_nBinHour = nHour;
+
+		m_ulRecordCount = 0;
+		m_ulLastRecord  = 0;
+
+		FILE* lpT = CDBFPSConfig::Instance().OpenTraceLog();
+		if ( lpT )
+		{
+			if ( m_lpPassFileBIN )
+				fprintf( lpT, "BIN opened: %s\n", szFileSpec );
+			else
+				fprintf( lpT, "BIN fopen failed: %s\n", szFileSpec );
 			fclose( lpT );
 		}
 	}
@@ -232,64 +276,20 @@ CEMSDBFDataMgr::WritePassSchedule( EMSDBFPASSRECORD2 PassRecord, std::string szC
 		oTime.GetTime(&tmFields);
 		int nPassHour = tmFields.nHour;
 
-		EMSTIMEFIELDS tmFieldsFile;
-		oTime = m_TimeEnd;
-		oTime.GetTime(&tmFieldsFile);
-		int nFileHour = tmFieldsFile.nHour;
 		int iError;
-		
-		if ( !( nFileHour == nPassHour ) || !( m_lpPassFileBIN ))
+
+		// Both files are opened per hour by EnsureHourFileOpen, which the
+		// generation loop calls at every hour boundary. This covers a caller that
+		// writes without having done so, and a file whose fopen failed earlier.
+		if ( m_nBinHour != nPassHour || !m_lpPassFileBIN || m_nCurrentHour != nPassHour )
 		{
-			TCHAR szFileName[256];
-			TCHAR szFileSpec[256];
-
-			memset(szFileName, 0, sizeof(szFileName));
-			memset(szFileSpec, 0, sizeof(szFileSpec));
-
-			if ( m_lpPassFileBIN )
-			{
-				fflush(m_lpPassFileBIN );
-
-				fclose( m_lpPassFileBIN );
-				m_lpPassFileBIN = NULL;
-			}
-
-			if ( !m_lpPassFileBIN)
-			{
-				_stprintf( szFileName, TEXT( "\\BIN\\TSIDBFPass-%ld.bin" ), nPassHour );
-				
-				lstrcpy( szFileSpec, szCombinerIP.c_str() );
-
-				lstrcat( szFileSpec, szFileName ); 
-
-				m_lpPassFileBIN = fopen( szFileSpec, "wb" );
-				{
-					FILE* lpT = CDBFPSConfig::Instance().OpenTraceLog();
-					if ( lpT )
-					{
-						if ( m_lpPassFileBIN )
-							fprintf( lpT, "BIN opened: %s\n", szFileSpec );
-						else
-							fprintf( lpT, "BIN fopen failed: %s\n", szFileSpec );
-						fclose( lpT );
-					}
-				}
-
-				m_TimeStart.intTime = PassRecord.timestamp.intTime;
-				m_TimeEnd.intTime   = PassRecord.timestamp.intTime;
-
-				m_ulRecordCount = 0;
-				m_ulLastRecord  = 0;
-
-			}
-			
-	
-			if ( m_nCurrentHour != nPassHour )
-			{
-				EnsureHourFileOpen( nPassHour, szCombinerIP );
-			}
-
+			EnsureHourFileOpen( nPassHour, szCombinerIP );
 		}
+
+		if ( m_ulRecordCount == 0 )
+			m_TimeStart.intTime = PassRecord.timestamp.intTime;
+		m_TimeEnd.intTime = PassRecord.timestamp.intTime;
+		m_ulRecordCount++;
 
 		if ( m_lpPassFileBIN )
 		{

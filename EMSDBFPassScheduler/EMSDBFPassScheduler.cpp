@@ -23,6 +23,10 @@
 #include <windows.h>
 #include <stdio.h> // debug
 #include <iostream>
+#include <algorithm>
+#include <map>
+#include <memory>
+#include <set>
 
 #include "ESecDesc.h"
 
@@ -244,26 +248,350 @@ static bool _HasSchedulableSatellite( const EMSDBFAZEL* aAzEls, ULONG ulActual, 
 	return false;
 }
 
+//---------------------------------------------------------------------------
+// Pass schedule generation across all plates
+//
+// Every (plate, combiner) pair is a CombinerRun. All runs are stepped through
+// the same second together -- time is the outer loop, not the inner one -- so
+// that each second can be decided for the whole site at once:
+//
+//   1. Each run computes the satellites in view of its plate (the same pointing
+//      pipeline as before: site az/el, LEO/MEO filter, plate az/el and window,
+//      constellation choice, DBF phases), sorted by descending plate elevation.
+//   2. With <PlateArbitration> on, every satellite that clears _IsSchedulable on
+//      at least one run is given to exactly ONE run: the one that sees it
+//      highest above its plate face (nearest boresight, so the most gain). The
+//      run that had it the previous second gets <HandoverMarginDeg> added to its
+//      score, so a satellite near a sector boundary is not handed back and forth
+//      every second. A run already holding MaxSatellites takes no more, and the
+//      satellite falls through to its next-best run -- that overflow is what
+//      lets a busy plate's neighbours pick up satellites it cannot.
+//   3. A run whose primary constellation ended up with nothing (none in view, or
+//      all owned elsewhere) tries its secondary constellation, which is
+//      arbitrated the same way against what is already owned.
+//   4. Each run writes its owned satellites, in descending plate elevation, and
+//      -- with <WriteNullOnlyRecords> on -- a DBF_PASSREC_NULL_ONLY record for
+//      every other satellite of the same constellation in its view, so its
+//      collector can null rather than beamform it.
+//
+// With arbitration off, step 2 lets every run take its own schedulable
+// satellites (up to MaxSatellites) regardless of the others, and the secondary
+// fallback is decided before arbitration exactly as it used to be. That is the
+// old behaviour, apart from the cap now being applied after the schedulability
+// test rather than before it (see _Arbitrate).
+//
+// Nothing here changes the record layout: EMSDBFPASSRECORD2 is still 320 bytes.
+//---------------------------------------------------------------------------
+
+namespace
+{
+	// Everything one combiner needs for the whole run, plus its state for the
+	// second being generated.
+	struct CombinerRun
+	{
+		ULONG                               nPlate;		// index into vectDbfPlate and m_vectPlates
+		const EMSDBFPLATECFG*               pPlateCfg;
+		const EMSDBFCOMBINERCFG*            pCombiner;
+		const EMSDBFARRAY*                  pPlate;
+		EMSDBFPASITELOCATIONCFG             siteLocation;
+
+		std::string                         szPrimary;
+		std::string                         szSecondary;
+		std::vector<EMSDBFPASATCFG>         vectPrimarySats;
+		std::vector<EMSDBFPASATCFG>         vectSecondarySats;
+		std::unique_ptr<CDBFPointingAngles> pPA;
+		std::unique_ptr<CDBFPointingAngles> pPASecondary;
+		std::unique_ptr<CEMSDBFDataMgr>     pWriter;		// this combiner's BIN/CSV files
+
+		// This second.
+		std::vector<EMSDBFAZEL>             vInView;		// descending plate elevation
+		ULONG                               ulInViewRaw;	// pipeline count, before sorting/filtering
+		bool                                bSecondary;	// vInView is the secondary constellation
+		std::vector<bool>                   vOwned;		// parallel to vInView
+		ULONG                               ulOwned;
+
+		bool IsFixedPoint() const { return pPlate->wFixedPointNumber > 0; }
+		bool HasSecondary() const { return !szSecondary.empty() && !IsFixedPoint(); }
+		CDBFPointingAngles& ActivePA() { return bSecondary ? *pPASecondary : *pPA; }
+		const std::vector<EMSDBFPASATCFG>& ActiveSats() const { return bSecondary ? vectSecondarySats : vectPrimarySats; }
+		const std::string& ActiveConstellation() const { return bSecondary ? szSecondary : szPrimary; }
+		WORD PlateId() const { return pPlateCfg->wPlateId; }
+		WORD CombinerId() const { return pCombiner->wCombinerId; }
+
+		void SetInView( std::vector<EMSDBFAZEL>& v, ULONG ulRaw, bool bIsSecondary )
+		{
+			vInView.swap( v );
+			ulInViewRaw = ulRaw;
+			bSecondary  = bIsSecondary;
+			vOwned.assign( vInView.size(), false );
+			ulOwned     = 0;
+		}
+	};
+
+	typedef std::vector< std::unique_ptr<CombinerRun> > CombinerRuns;
+}
+
+// Satellites take part in arbitration; the fixed-point "satellites" (ID 0) and
+// the sun vector (999) belong to the run that produced them.
+static bool _IsArbitrated( ULONG ulSatID )
+{
+	return ulSatID != 0 && ulSatID != 999;
+}
+
+static bool _HasSchedulable( const std::vector<EMSDBFAZEL>& v, const EMSDBFPLATECFG& plateCfg )
+{
+	return !v.empty() && _HasSchedulableSatellite( &v[0], (ULONG) v.size(), plateCfg );
+}
+
+// The pointing pipeline for one constellation of one combiner at timeNow. vOut
+// gets the satellites in view of the plate, sorted by descending plate
+// elevation; the return value is the pipeline's own count (ulActual), which is
+// what picks the frequency-domain process for a lone LEO satellite.
+static ULONG _ComputeInView( CDBFPointingAngles& oPA, const EMSDBFARRAY& plate, EMSTIME timeNow,
+							 std::vector<EMSDBFAZEL>& vOut )
+{
+	vOut.assign( culMaxSats, EMSDBFAZEL() );
+	memset( &vOut[0], 0, sizeof(EMSDBFAZEL) * culMaxSats );
+
+	ULONG ulActual = 0;
+
+	if ( plate.wFixedPointNumber > 0 )
+	{
+		oPA.GetFixedPointSched( &vOut[0], &ulActual );
+	}
+	else
+	{
+		oPA.GetSatelliteAZELs( timeNow, &vOut[0], &ulActual );
+		oPA.CheckLEOMEO( &vOut[0], &ulActual );
+		oPA.GetPlateAZELs( &vOut[0], &ulActual );
+		oPA.GetConstellationAZELs( &vOut[0], &ulActual );
+		oPA.GetDBFPhase( &vOut[0], &ulActual );
+	}
+
+	if ( ulActual > culMaxSats ) ulActual = culMaxSats;
+	vOut.resize( ulActual );
+	std::stable_sort( vOut.begin(), vOut.end(), &elevation_sorter );
+
+	return ulActual;
+}
+
+// Hands out satellites for one round. vWhich lists the runs taking part; each
+// keeps whatever it already owns.
+//
+// Only satellites passing _IsSchedulable compete, and the MaxSatellites cap
+// applies to what is actually scheduled. The old code capped first and tested
+// second, so a satellite that failed the test (above the site blockage limit,
+// say) still used up one of the slots and pushed a schedulable one out.
+//
+// bExclusive (arbitration on): claims from every run are ranked together by
+// plate elevation, plus dMargin for the run that owned the satellite the
+// previous second, and taken best first; a satellite already owned, or a run
+// already full, is skipped. Ties keep config order, so the earlier plate and
+// combiner win. mapOwner records who got each satellite.
+//
+// !bExclusive (arbitration off): each run simply takes its own best ulCap.
+static void _Arbitrate( CombinerRuns& vRuns, const std::vector<size_t>& vWhich, bool bExclusive,
+						double dMargin, ULONG ulCap,
+						const std::map<ULONG, size_t>& mapPrevOwner, std::map<ULONG, size_t>& mapOwner )
+{
+	struct Claim { size_t nRun; size_t nCand; double dScore; };
+	std::vector<Claim> vClaims;
+
+	for ( size_t w = 0; w < vWhich.size(); w++ )
+	{
+		const size_t n = vWhich[w];
+		CombinerRun& run = *vRuns[n];
+
+		for ( size_t i = 0; i < run.vInView.size(); i++ )
+		{
+			const EMSDBFAZEL& azel = run.vInView[i];
+			if ( run.vOwned[i] || !_IsSchedulable( azel, *run.pPlateCfg ) )
+				continue;
+
+			double dScore = azel.degPlateElevation;
+			if ( bExclusive && _IsArbitrated( azel.ulSatID ) )
+			{
+				if ( mapOwner.count( azel.ulSatID ) )
+					continue;		// taken in an earlier round
+
+				std::map<ULONG, size_t>::const_iterator it = mapPrevOwner.find( azel.ulSatID );
+				if ( it != mapPrevOwner.end() && it->second == n )
+					dScore += dMargin;
+			}
+
+			Claim c = { n, i, dScore };
+			vClaims.push_back( c );
+		}
+	}
+
+	if ( bExclusive )
+	{
+		std::stable_sort( vClaims.begin(), vClaims.end(),
+			[]( const Claim& a, const Claim& b ) { return a.dScore > b.dScore; } );
+	}
+
+	for ( size_t c = 0; c < vClaims.size(); c++ )
+	{
+		CombinerRun& run = *vRuns[ vClaims[c].nRun ];
+		if ( run.ulOwned >= ulCap )
+			continue;
+
+		const ULONG ulSatID = run.vInView[ vClaims[c].nCand ].ulSatID;
+		if ( bExclusive && _IsArbitrated( ulSatID ) )
+		{
+			if ( mapOwner.count( ulSatID ) )
+				continue;
+			mapOwner[ ulSatID ] = vClaims[c].nRun;
+		}
+
+		run.vOwned[ vClaims[c].nCand ] = true;
+		run.ulOwned++;
+	}
+}
+
+// The fields every record for azel carries, owned or null-only.
+static void _FillCommonRecord( const CombinerRun& run, const EMSDBFAZEL& azel, EMSTIME timeNow,
+							   ULONG ulLutId, EMSDBFPASSRECORD2& rec )
+{
+	memset( &rec, 0, sizeof(EMSDBFPASSRECORD2) );
+
+	rec.timestamp  = timeNow;
+	rec.ulLutID    = ulLutId;
+	rec.wPlateID   = run.PlateId();
+	rec.wAntennaID = run.CombinerId();
+	rec.ulSatID    = azel.ulSatID;
+	rec.ulPassID   = azel.ulPassID;
+
+	const std::vector<EMSDBFPASATCFG>& vSats = run.ActiveSats();
+	for ( size_t s = 0; s < vSats.size(); s++ )
+	{
+		if ( vSats[s].ulSatId == azel.ulSatID )
+		{
+			// Config carries MHz as a double; the record carries whole Hz.
+			rec.ulDownFrequencyHz = EMSDBF_HZ_FROM_MHZ( vSats[s].fFrequency );
+			rec.wPolarization     = ( vSats[s].szPolarisation == "RHCP" ) ? 1 : 0;
+			break;
+		}
+	}
+
+	rec.fAzimuth        = (float) azel.degSatAzimuth;
+	rec.fElevation      = (float) azel.degSatElevation;
+	rec.fPlateAzimuth   = (float) azel.degPlateAzimuth;
+	rec.fPlateElevation = (float) azel.degPlateElevation;
+	memcpy( &rec.timeCoord, &azel.timeCoord, sizeof(EMSTIMECOORD) );
+
+	// RR the number of channels is one more than the number of cells
+	for ( ULONG k = 0; ( k < (ULONG) run.pPlate->wCellNumber + 1 ) && ( k < DBF_MAX_CHANNELS ); k++ )
+	{
+		float fPhaseAngle = atan2( azel.acmplxPhase[k].im, azel.acmplxPhase[k].re );
+		rec.fPhase[k] = fPhaseAngle * c_dRadToDeg;
+	}
+}
+
+// Reference beacon for an owned record: stamps the beacon due this second, if
+// any, and its predicted FOA/TOA through this satellite. Unchanged from the
+// per-combiner loop this replaced.
+static void _ApplyRefBeacon( CombinerRun& run, CEMSDBFDataMgr& oRefBeacons, EMSTIME timeNow, EMSDBFPASSRECORD2& rec )
+{
+	if ( !oRefBeacons.CheckRefBeacon( &rec ) )
+		return;
+
+	CEMSCoordSystem oCoord;
+	EMSTIMECOORD timeCoord;
+	EMSRANGERATE UPRangeRate;
+	EMSRANGERATE DOWNRangeRate;
+	double dConstellationFrequency;
+	double dWaveLength;
+
+	CDBFPointingAngles& oPA = run.ActivePA();
+
+	EMSVECTOR refPosition  = oCoord.ToEarthFixed( rec.RefLocation );
+	EMSVECTOR sitePosition = oCoord.ToEarthFixed( run.siteLocation.locnAntenna );
+
+	oPA.GetSatelliteVectorEF( timeNow, rec.ulSatID, &timeCoord );
+
+	// Check Reference Beacon visibility
+	EMSVECTOR vDiff = CEMSVector::Sub( timeCoord.coord.radius, refPosition );
+	vDiff = CEMSVector::Normalize( vDiff );
+	EMSVECTOR vTemp = CEMSVector::Normalize( refPosition );
+	float fCosElevation = CEMSVector::DotProduct( vDiff, vTemp );
+	rec.fBeaconElevation = asin( fCosElevation ) * c_dRadToDeg;
+
+	if ( rec.fBeaconElevation > 0.0 )
+	{
+		timeCoord.coordSystem = COORDSYS_EarthFixed;
+		CEMSRangeRate::Calculate( refPosition, &timeCoord, 1, &UPRangeRate );
+		CEMSRangeRate::Calculate( sitePosition, &timeCoord, 1, &DOWNRangeRate );
+
+		rec.fTOA = ( UPRangeRate.fRange + DOWNRangeRate.fRange ) / c_dVelocityOfLight;
+
+		double dV = DOWNRangeRate.fRangeRate / c_dVelocityOfLight;
+
+		double dNominalUpFreq = (double) rec.fRefTxFrequency + 406.0e6;
+		float fUpDoppler = ( dNominalUpFreq / ( 1.0 + UPRangeRate.fRangeRate / c_dVelocityOfLight ) - dNominalUpFreq );
+
+		oPA.GetConstellation( rec.ulSatID, &dWaveLength, &dConstellationFrequency );
+
+		float fDownFrequency = dConstellationFrequency + (double)( rec.fRefTxFrequency - 50000.0 + fUpDoppler );
+
+		float fDownDoppler = -( 1.0 - sqrt( ( 1.0 - dV ) / ( 1.0 + dV ) ) ) * fDownFrequency;
+
+		rec.fFOA = rec.fRefTxFrequency + fDownDoppler + fUpDoppler;
+	}
+	else
+	{
+		// Beacon is below this satellite's horizon, so there is no FOA or TOA to
+		// compute. CheckRefBeacon has already stamped the beacon id, message,
+		// location and transmit frequency into the record, and leaving them there
+		// publishes a beacon with fFOA and fTOA still at zero -- indistinguishable
+		// downstream from a measured zero. Put the record back into the "no beacon
+		// this second" state instead. fBeaconElevation is deliberately left as
+		// computed: it is what says why the beacon was dropped.
+		CEMSDBFDataMgr::ClearRefBeacon( &rec );
+	}
+}
+
+static void _FormatTime( EMSTIME t, char* szOut, size_t nOut )
+{
+	CEMSTime oTime = t;
+	EMSTIMEFIELDS tf;
+	oTime.GetTime( &tf );
+	_snprintf_s( szOut, nOut, _TRUNCATE, "%04d/%02d/%02d %02d:%02d:%02d",
+		tf.nYear, tf.nMonth, tf.nDay, tf.nHour, tf.nMinute, tf.nSecond );
+}
+
+// Seconds generated, but not written, before startTime when arbitration is on.
+// Each hourly run rewrites the files from the top of the current hour, and
+// handover hysteresis depends on who owned a satellite the second before, so
+// without a lead-in every hour file would start from a cold ownership state
+// and could hand a satellite over at hh:00:00 for no reason.
+static const LONGLONG cs_llArbitrationWarmupSec = 300;
+
+// The collector keeps at most this many nulling directions per second
+// (DBF_MAX_NULL_CONSTRAINTS in the collector's emsDBFtypes.h), owned satellites
+// first, so null-only records beyond it would only be discarded there.
+static const ULONG cs_ulMaxNullDirections = 12;
+
 void
 CEMSDBFSchedulerService::_GenerateNewPassSched( EMSTIME startTime, EMSTIME endTime )
 {
-	ULONG			  ulActual = 0;
-	EMSDBFAZEL	      aAzEls[culMaxSats]={{0}};
-	EMSDBFAZEL	      aAzElsSecondary[culMaxSats]={{0}};
-	EMSTLEDATA2		  aTLE2[culMaxSats]={{0}};
-
-	EMS_RESULT hr = EMS_OK;
+	CDBFPSConfig& cfg = CDBFPSConfig::Instance();
+	const bool   cbArbitrate = cfg.PlateArbitration();
+	const double cdMargin    = cfg.HandoverMarginDeg();
+	const bool   cbNullOnly  = cfg.WriteNullOnlyRecords();
+	const ULONG  culCap      = cfg.MaxSatellites();
 
 	// Everything per plate - acceptance window, scheduling thresholds, location and
 	// combiners - lives in DBFPassSchedule.xml, not in the plate file that SetPlate()
-	// below comes from. All of it is taken from this plate's own entry: these used to
-	// be single members overwritten per plate in _Init, so every plate was written to
-	// the last plate's combiners and each plate truncated the previous one's files.
+	// below comes from. All of it is taken from this plate's own entry.
 	// m_ulPlates is this vector's own size, so the index is in range; the guard only
 	// covers a malformed config.
 	const std::vector<EMSDBFPLATECFG>& vectPlateCfg = m_oDBFPassSchedCfg.GetDbfPassScheduleCfg().vectDbfPlate;
 
-	for(ULONG nPlate = 0; nPlate < m_ulPlates; nPlate++)
+	CombinerRuns vRuns;
+	ULONG ulPlatesUsed = 0;
+
+	for ( ULONG nPlate = 0; nPlate < m_ulPlates; nPlate++ )
 	{
 		if ( nPlate >= vectPlateCfg.size() ) continue;
 
@@ -273,7 +601,7 @@ CEMSDBFSchedulerService::_GenerateNewPassSched( EMSTIME startTime, EMSTIME endTi
 		// empty vector here was an access violation in VCRUNTIME140 on every start.
 		if ( nPlate >= m_vectPlates.size() || nPlate >= m_vectPlateLoaded.size() || !m_vectPlateLoaded[nPlate] )
 		{
-			FILE* lpTrace = CDBFPSConfig::Instance().OpenTraceLog();
+			FILE* lpTrace = cfg.OpenTraceLog();
 			if ( lpTrace )
 			{
 				fprintf( lpTrace,
@@ -286,332 +614,304 @@ CEMSDBFSchedulerService::_GenerateNewPassSched( EMSTIME startTime, EMSTIME endTi
 		}
 
 		const EMSDBFPLATECFG& plateCfg = vectPlateCfg[nPlate];
-		const std::vector<EMSDBFCOMBINERCFG>& vectCombiners = plateCfg.vectDbfCombiner;
-		const WORD wPlateId = plateCfg.wPlateId;
+		ulPlatesUsed++;
 
-		EMSDBFPASITELOCATIONCFG siteLocation;
-		memset( &siteLocation, 0, sizeof(EMSDBFPASITELOCATIONCFG) );
-		siteLocation.ulLutId = m_ulLutId;
-		memcpy( &siteLocation.locnAntenna, &plateCfg.plateLocation, sizeof(EMSLOCATION) );
-
-		ULONG nCombBoardCount  = vectCombiners.size();
-
-		for(ULONG nCombBoard = 0; nCombBoard < nCombBoardCount; nCombBoard++)
+		for ( size_t nComb = 0; nComb < plateCfg.vectDbfCombiner.size(); nComb++ )
 		{
-			m_oDMgr.Initialize();
-			CDBFPointingAngles oPA;
-			CDBFPointingAngles oPASecondary;
-			CDBFNullPointing oNP;
-			CEMSCoordSystem	oCoord;
-			//CEMSRangeRate oRange;
+			std::unique_ptr<CombinerRun> pRun( new CombinerRun() );
+			CombinerRun& run = *pRun;
 
-			EMSDBFPASSRECORD2	PassRecord;
-			EMSLOCATION refLocation;
-			EMSVECTOR refPosition;
-			EMSVECTOR sitePosition;
-			EMSVECTOR vDiff, vTemp;
-			EMSTIMECOORD timeCoord;
-			EMSRANGERATE UPRangeRate;
-			EMSRANGERATE DOWNRangeRate;
-			double dConstellationFrequency;
-			double dWaveLength;
-			float fUpDoppler;
-			float fDownDoppler;
-			float fDownFrequency;
-			float fRefFrequency;
-			float fCosElevation;
-			ULONG xx = sizeof(PassRecord);
+			run.nPlate      = nPlate;
+			run.pPlateCfg   = &plateCfg;
+			run.pCombiner   = &plateCfg.vectDbfCombiner[nComb];
+			run.pPlate      = &m_vectPlates[nPlate];
+			run.ulInViewRaw = 0;
+			run.bSecondary  = false;
+			run.ulOwned     = 0;
 
-			BOOL bOK = false;
-
-			double dScaleFactor = 4096; // 2^12 temporary test RR
-			
-			std::vector<EMSDBFPASATCFG> ulVectAllSats;
-			std::vector<EMSDBFPASATCFG> ulVectAllSatsSecondary;
-			std::string szCombinerIP = vectCombiners[nCombBoard].szIpAddress;
+			memset( &run.siteLocation, 0, sizeof(EMSDBFPASITELOCATIONCFG) );
+			run.siteLocation.ulLutId = m_ulLutId;
+			memcpy( &run.siteLocation.locnAntenna, &plateCfg.plateLocation, sizeof(EMSLOCATION) );
 
 			// The <constellation> value may name a single constellation ("BEIDOU") or a
 			// primary and fallback pair ("BEIDOU,GLONASS"). When no primary satellite is
-			// in view at a given time step, the fallback constellation is tried instead.
-			std::string szPrimaryConstellation, szSecondaryConstellation;
-			_SplitConstellationNames( vectCombiners[nCombBoard].szConstellation, szPrimaryConstellation, szSecondaryConstellation );
+			// available at a given time step, the fallback constellation is tried instead.
+			_SplitConstellationNames( run.pCombiner->szConstellation, run.szPrimary, run.szSecondary );
+			run.vectPrimarySats = _GetSatVectorForConstellation( run.szPrimary );
 
-			ulVectAllSats = _GetSatVectorForConstellation( szPrimaryConstellation );
+			run.pPA.reset( new CDBFPointingAngles() );
+			run.pPA->Initialize( run.vectPrimarySats, run.siteLocation );
+			run.pPA->SetPlate( &m_vectPlates[nPlate] );
+			run.pPA->SetPlateLimits( plateCfg.fPlateMinElevation, plateCfg.fPlateMinAzimuth, plateCfg.fPlateMaxAzimuth );
 
-			bool bHasSecondaryConstellation = !szSecondaryConstellation.empty();
-			if ( bHasSecondaryConstellation )
+			if ( !run.szSecondary.empty() )
 			{
-				ulVectAllSatsSecondary = _GetSatVectorForConstellation( szSecondaryConstellation );
+				run.vectSecondarySats = _GetSatVectorForConstellation( run.szSecondary );
+				run.pPASecondary.reset( new CDBFPointingAngles() );
+				run.pPASecondary->Initialize( run.vectSecondarySats, run.siteLocation );
+				run.pPASecondary->SetPlate( &m_vectPlates[nPlate] );
+				run.pPASecondary->SetPlateLimits( plateCfg.fPlateMinElevation, plateCfg.fPlateMinAzimuth, plateCfg.fPlateMaxAzimuth );
 			}
 
-			hr = oPA.Initialize(ulVectAllSats, siteLocation);
-			hr = oNP.Initialize();
+			run.pWriter.reset( new CEMSDBFDataMgr() );
+			run.pWriter->Initialize();
 
-			oPA.SetPlate(&m_vectPlates[nPlate]);
+			vRuns.push_back( std::move( pRun ) );
+		}
+	}
 
-			if ( bHasSecondaryConstellation )
+	{
+		FILE* lpTrace = cfg.OpenTraceLog();
+		if ( lpTrace )
+		{
+			fprintf( lpTrace,
+				"Scheduling %u combiner(s) on %lu plate(s): PlateArbitration=%s HandoverMarginDeg=%.1f "
+				"MaxSatellites=%lu WriteNullOnlyRecords=%s\n",
+				(unsigned) vRuns.size(), ulPlatesUsed, cbArbitrate ? "true" : "false", cdMargin,
+				culCap, cbNullOnly ? "true" : "false" );
+			for ( size_t n = 0; n < vRuns.size(); n++ )
 			{
-				hr = oPASecondary.Initialize(ulVectAllSatsSecondary, siteLocation);
-				oPASecondary.SetPlate(&m_vectPlates[nPlate]);
+				const CombinerRun& run = *vRuns[n];
+				fprintf( lpTrace, "  plate %u combiner %u: %s%s%s -> %s\n",
+					run.PlateId(), run.CombinerId(), run.szPrimary.c_str(),
+					run.szSecondary.empty() ? "" : " then ", run.szSecondary.c_str(),
+					run.pCombiner->szIpAddress.c_str() );
+			}
+			fclose( lpTrace );
+		}
+	}
+
+	if ( vRuns.empty() )
+		return;
+
+	std::vector<size_t> vAllRuns( vRuns.size() );
+	for ( size_t n = 0; n < vRuns.size(); n++ ) vAllRuns[n] = n;
+
+	std::map<ULONG, size_t> mapPrevOwner;	// satellite -> run, previous second
+	std::set<ULONG>         setPrevUnscheduled;
+	std::vector<EMSDBFAZEL> vScratch;
+
+	EMSTIME timeNow = startTime;
+	if ( cbArbitrate )
+		timeNow.intTime -= cs_llArbitrationWarmupSec * c_iNanoSecsPerSec;
+
+	int nCurrentHour = -1;
+
+	while ( timeNow.intTime < endTime.intTime )
+	{
+		const bool cbWrite = timeNow.intTime >= startTime.intTime;
+
+		if ( cbWrite )
+		{
+			CEMSTime oHourCheck = timeNow;
+			EMSTIMEFIELDS tmHourCheck;
+			oHourCheck.GetTime( &tmHourCheck );
+			if ( tmHourCheck.nHour != nCurrentHour )
+			{
+				nCurrentHour = tmHourCheck.nHour;
+				for ( size_t n = 0; n < vRuns.size(); n++ )
+					vRuns[n]->pWriter->EnsureHourFileOpen( nCurrentHour, vRuns[n]->pCombiner->szIpAddress );
+			}
+		}
+
+		// 1. Primary constellation for every run. Without arbitration the secondary
+		//    fallback is decided here, as it always was: only when the primary has
+		//    nothing schedulable at all.
+		for ( size_t n = 0; n < vRuns.size(); n++ )
+		{
+			CombinerRun& run = *vRuns[n];
+
+			ULONG ulRaw = _ComputeInView( *run.pPA, *run.pPlate, timeNow, vScratch );
+			run.SetInView( vScratch, ulRaw, false );
+
+			if ( !cbArbitrate && run.HasSecondary() && !_HasSchedulable( run.vInView, *run.pPlateCfg ) )
+			{
+				ulRaw = _ComputeInView( *run.pPASecondary, *run.pPlate, timeNow, vScratch );
+				if ( _HasSchedulable( vScratch, *run.pPlateCfg ) )
+					run.SetInView( vScratch, ulRaw, true );
+			}
+		}
+
+		// 2. Hand the satellites out.
+		std::map<ULONG, size_t> mapOwner;
+		_Arbitrate( vRuns, vAllRuns, cbArbitrate, cdMargin, culCap, mapPrevOwner, mapOwner );
+
+		// 3. With arbitration, a run left with nothing from its primary tries its
+		//    secondary, competing only for what nobody owns yet.
+		if ( cbArbitrate )
+		{
+			std::vector<size_t> vRetry;
+			for ( size_t n = 0; n < vRuns.size(); n++ )
+			{
+				CombinerRun& run = *vRuns[n];
+				if ( run.ulOwned != 0 || !run.HasSecondary() )
+					continue;
+
+				ULONG ulRaw = _ComputeInView( *run.pPASecondary, *run.pPlate, timeNow, vScratch );
+				if ( _HasSchedulable( vScratch, *run.pPlateCfg ) )
+				{
+					run.SetInView( vScratch, ulRaw, true );
+					vRetry.push_back( n );
+				}
 			}
 
-			oPA.SetPlateLimits( plateCfg.fPlateMinElevation,
-								plateCfg.fPlateMinAzimuth,
-								plateCfg.fPlateMaxAzimuth );
+			if ( !vRetry.empty() )
+				_Arbitrate( vRuns, vRetry, true, cdMargin, culCap, mapPrevOwner, mapOwner );
+		}
 
-			if ( bHasSecondaryConstellation )
+		// 4. Trace what changed: satellites moving between plates, and satellites
+		//    every run that could take them was too full to. Transitions only, so
+		//    an overloaded hour costs a line per satellite, not one per second.
+		if ( cbWrite )
+		{
+			std::set<ULONG> setUnscheduled;
+			std::string szLog;
+			char szTime[32] = "";
+			char szLine[256];
+
+			_FormatTime( timeNow, szTime, sizeof(szTime) );
+
+			if ( cbArbitrate )
 			{
-				oPASecondary.SetPlateLimits( plateCfg.fPlateMinElevation,
-											 plateCfg.fPlateMinAzimuth,
-											 plateCfg.fPlateMaxAzimuth );
+				for ( size_t n = 0; n < vRuns.size(); n++ )
+				{
+					const CombinerRun& run = *vRuns[n];
+					for ( size_t i = 0; i < run.vInView.size(); i++ )
+					{
+						const ULONG ulSatID = run.vInView[i].ulSatID;
+						if ( _IsArbitrated( ulSatID ) && !mapOwner.count( ulSatID )
+							&& _IsSchedulable( run.vInView[i], *run.pPlateCfg ) )
+						{
+							setUnscheduled.insert( ulSatID );
+						}
+					}
+				}
+
+				for ( std::map<ULONG, size_t>::const_iterator it = mapOwner.begin(); it != mapOwner.end(); ++it )
+				{
+					std::map<ULONG, size_t>::const_iterator prev = mapPrevOwner.find( it->first );
+					if ( prev == mapPrevOwner.end() || prev->second == it->second )
+						continue;
+
+					const CombinerRun& from = *vRuns[ prev->second ];
+					const CombinerRun& to   = *vRuns[ it->second ];
+					_snprintf_s( szLine, sizeof(szLine), _TRUNCATE,
+						"%s Handover SatID %lu: plate %u combiner %u -> plate %u combiner %u\n",
+						szTime, it->first, from.PlateId(), from.CombinerId(), to.PlateId(), to.CombinerId() );
+					szLog += szLine;
+				}
+
+				for ( std::set<ULONG>::const_iterator it = setUnscheduled.begin(); it != setUnscheduled.end(); ++it )
+				{
+					if ( setPrevUnscheduled.count( *it ) )
+						continue;
+					_snprintf_s( szLine, sizeof(szLine), _TRUNCATE,
+						"%s SatID %lu not scheduled: every combiner that can see it already has "
+						"MaxSatellites=%lu\n", szTime, *it, culCap );
+					szLog += szLine;
+				}
+			}
+			else
+			{
+				for ( size_t n = 0; n < vRuns.size(); n++ )
+				{
+					const CombinerRun& run = *vRuns[n];
+					ULONG ulSchedulable = 0;
+					for ( size_t i = 0; i < run.vInView.size(); i++ )
+						if ( _IsSchedulable( run.vInView[i], *run.pPlateCfg ) ) ulSchedulable++;
+
+					if ( ulSchedulable > culCap )
+					{
+						_snprintf_s( szLine, sizeof(szLine), _TRUNCATE,
+							"Scheduling %lu of %lu schedulable satellites on plate %u combiner %u "
+							"(MaxSatellites=%lu); dropping the %lu lowest by plate elevation.\n",
+							culCap, ulSchedulable, run.PlateId(), run.CombinerId(), culCap,
+							ulSchedulable - culCap );
+						szLog += szLine;
+					}
+				}
 			}
 
-			ULONG irec = 0;
-
-			EMSTIME timeNow = startTime;
-			int nCurrentHour = -1;
-
-			while( timeNow.intTime < endTime.intTime  )
+			if ( !szLog.empty() )
 			{
-				CEMSTime oHourCheck = timeNow;
-				EMSTIMEFIELDS tmHourCheck;
-				oHourCheck.GetTime( &tmHourCheck );
-				if ( tmHourCheck.nHour != nCurrentHour )
+				FILE* lpTrace = cfg.OpenTraceLog();
+				if ( lpTrace )
 				{
-					nCurrentHour = tmHourCheck.nHour;
-					m_oDMgr.EnsureHourFileOpen( nCurrentHour, szCombinerIP );
+					fputs( szLog.c_str(), lpTrace );
+					fclose( lpTrace );
+				}
+			}
+
+			setPrevUnscheduled.swap( setUnscheduled );
+		}
+
+		// 5. Write. Owned records first, in descending plate elevation (the
+		//    collector's nulling keeps the first of two close directions, and its
+		//    beam slots fill in file order), then the null-only ones.
+		if ( cbWrite )
+		{
+			bool bTestSun = true;
+
+			for ( size_t n = 0; n < vRuns.size(); n++ )
+			{
+				CombinerRun& run = *vRuns[n];
+				EMSDBFPASSRECORD2 PassRecord;
+
+				for ( size_t i = 0; i < run.vInView.size(); i++ )
+				{
+					if ( !run.vOwned[i] )
+						continue;
+
+					const EMSDBFAZEL& azel = run.vInView[i];
+					_FillCommonRecord( run, azel, timeNow, m_ulLutId, PassRecord );
+
+					// Frequency-domain method only for a LEO satellite alone in view.
+					PassRecord.wProcessID = ( azel.ulSatID < 300 && run.ulInViewRaw == 1 ) ? 1 : 2;
+
+					_ApplyRefBeacon( run, m_oDMgr, timeNow, PassRecord );
+
+					run.pWriter->WritePassSchedule( PassRecord, run.pCombiner->szIpAddress, bTestSun, run.ActiveConstellation() );
 				}
 
-				memset( aAzEls, 0, sizeof(EMSDBFAZEL) * culMaxSats);
+				if ( !cbNullOnly )
+					continue;
 
-				// Tracks which constellation's data is actually driving this time step's
-				// pass record, so it can be logged and so downstream lookups (satellite
-				// frequency/polarization, wavelength, ECI vector) use the right source.
-				CDBFPointingAngles* pActivePA = &oPA;
-				std::vector<EMSDBFPASATCFG>* pActiveSatVector = &ulVectAllSats;
-				std::string szActiveConstellation = szPrimaryConstellation;
-
-				if( m_vectPlates[nPlate].wFixedPointNumber  > 0 )
+				// Directions only. Satellites outside this plate's azimuth window never
+				// reach vInView, so are not nulled here; the ones that matter most --
+				// owned by a neighbour but inside this plate's overlap -- are.
+				ULONG ulNullDirections = run.ulOwned;
+				for ( size_t i = 0; i < run.vInView.size() && ulNullDirections < cs_ulMaxNullDirections; i++ )
 				{
-					oPA.GetFixedPointSched( aAzEls, &ulActual );
+					const EMSDBFAZEL& azel = run.vInView[i];
+					if ( run.vOwned[i] || !_IsArbitrated( azel.ulSatID ) )
+						continue;
+
+					_FillCommonRecord( run, azel, timeNow, m_ulLutId, PassRecord );
+					PassRecord.wProcessID = DBF_PASSREC_NULL_ONLY;
+					CEMSDBFDataMgr::ClearRefBeacon( &PassRecord );
+
+					run.pWriter->WritePassSchedule( PassRecord, run.pCombiner->szIpAddress, bTestSun, run.ActiveConstellation() );
+					ulNullDirections++;
 				}
-				else
-				{
-					hr = oPA.GetSatelliteAZELs( timeNow, aAzEls, &ulActual );
-					hr = oPA.CheckLEOMEO( aAzEls, &ulActual );
-					hr = oPA.GetPlateAZELs( aAzEls, &ulActual );
-					hr = oPA.GetConstellationAZELs( aAzEls, &ulActual );
-					hr = oPA.GetDBFPhase( aAzEls, &ulActual );
+			}
+		}
 
-					if ( bHasSecondaryConstellation && !_HasSchedulableSatellite( aAzEls, ulActual, plateCfg ) )
-					{
-						// Primary constellation has nothing that will actually clear the
-						// scheduling threshold at this time step (it may still have shown
-						// up in aAzEls/ulActual above -- that only reflects the much looser
-						// horizon pipeline cutoff). Try the secondary constellation instead.
-						ULONG ulActualSecondary = 0;
-						memset( aAzElsSecondary, 0, sizeof(EMSDBFAZEL) * culMaxSats);
+		mapPrevOwner.swap( mapOwner );
 
-						hr = oPASecondary.GetSatelliteAZELs( timeNow, aAzElsSecondary, &ulActualSecondary );
-						hr = oPASecondary.CheckLEOMEO( aAzElsSecondary, &ulActualSecondary );
-						hr = oPASecondary.GetPlateAZELs( aAzElsSecondary, &ulActualSecondary );
-						hr = oPASecondary.GetConstellationAZELs( aAzElsSecondary, &ulActualSecondary );
-						hr = oPASecondary.GetDBFPhase( aAzElsSecondary, &ulActualSecondary );
+		timeNow.intTime += c_iNanoSecsPerSec;
+	}
 
-						if ( _HasSchedulableSatellite( aAzElsSecondary, ulActualSecondary, plateCfg ) )
-						{
-							memcpy( aAzEls, aAzElsSecondary, sizeof(EMSDBFAZEL) * ulActualSecondary );
-							ulActual = ulActualSecondary;
-							pActivePA = &oPASecondary;
-							pActiveSatVector = &ulVectAllSatsSecondary;
-							szActiveConstellation = szSecondaryConstellation;
-						}
-					}
+	for ( size_t n = 0; n < vRuns.size(); n++ )
+		vRuns[n]->pWriter->Reset();	// close the last hour's files
 
-					if (ulActual > 5)
-					{
-						float x = 1.0;
-					}
-				}
-
-				memset( &PassRecord, 0, sizeof(EMSDBFPASSRECORD2) );
-
-				PassRecord.wProcessID = 0; // do nothing
-				PassRecord.ulLutID	  = m_ulLutId;
-				PassRecord.wPlateID	  = wPlateId;
-				PassRecord.ulPassID	  = m_ulPassId;
-			
-				bool bTestSun = true;
-				if ( ulActual == 0 && PassRecord.wProcessID > 0 )
-				{
-					// Write Pass Records
-					PassRecord.timestamp  = timeNow;
-					//PassRecord.wAntennaID = m_vectPlates[nPlate].wPlateID;
-					PassRecord.wAntennaID = vectCombiners[nCombBoard].wCombinerId;
-					hr = m_oDMgr.WritePassSchedule( PassRecord, szCombinerIP, bTestSun, szActiveConstellation );
-				}
-				else if ( ulActual > 0 )
-				{
-					bool bPassOK = false;
-
-					std::sort(aAzEls, aAzEls + ulActual, &elevation_sorter);
-
-					// Publish at most MaxSatellites records for this time step. The sort
-					// above is by descending plate elevation, so the ones dropped are the
-					// lowest-elevation satellites. These are the same records the collector
-					// was already discarding on read -- CEMSDBFDataMgr::_AddPassRecord stops
-					// at DBF_MAX_SATELLITES per second -- so this does not lose anything that
-					// was reaching the beamformer. It just makes the cut deliberate and
-					// visible here instead of silent over there.
-					//
-					// ulActual is deliberately left alone: it is tested for == 1 below to
-					// pick the frequency-domain algorithm, and that test is about how many
-					// satellites are in view, not how many are being scheduled.
-					ULONG ulToSchedule = ulActual;
-					const ULONG culMaxToSchedule = CDBFPSConfig::Instance().MaxSatellites();
-
-					if ( ulToSchedule > culMaxToSchedule )
-					{
-						FILE* lpTrace = CDBFPSConfig::Instance().OpenTraceLog();
-						if ( lpTrace )
-						{
-							fprintf( lpTrace,
-								"Scheduling %lu of %lu satellites in view (MaxSatellites=%lu);"
-								" dropping the %lu lowest by plate elevation.\n",
-								culMaxToSchedule, ulActual, culMaxToSchedule,
-								ulActual - culMaxToSchedule );
-							fclose( lpTrace );
-						}
-
-						ulToSchedule = culMaxToSchedule;
-					}
-
-					for ( ULONG j = 0; j < ulToSchedule; j++ )
-					{
-						memset( &PassRecord, 0, sizeof(EMSDBFPASSRECORD2) );
-					
-						PassRecord.ulLutID	= m_ulLutId;
-						
-						int nSatType = pActivePA->GetConstellationType( aAzEls[j].ulSatID );
-
-						if ( ( aAzEls[j].ulSatID < 300 ) && ( ulActual == 1 ) )
-						{
-							PassRecord.wProcessID = 1; // Perform Frequency Domain method
-						}
-						else
-						{
-							PassRecord.wProcessID = 2; // Perform Time Domain method
-						}
-
-						// Check satellite elevation against the plate's configured window
-						// (the upper bound is TSI in-house DBF only -- blockage).
-						bPassOK = _IsSchedulable( aAzEls[j], plateCfg );
-
-						if ( bPassOK )
-						{
-							PassRecord.timestamp  = timeNow;
-							//PassRecord.wAntennaID      = m_vectPlates[nPlate].wPlateID;
-							PassRecord.wAntennaID	   = vectCombiners[nCombBoard].wCombinerId;
-							PassRecord.ulSatID         = aAzEls[j].ulSatID;
-							PassRecord.ulPassID        = aAzEls[j].ulPassID;
-
-							for ( ULONG s = 0; s < pActiveSatVector->size(); s++ )
-							{
-								if ( (*pActiveSatVector)[s].ulSatId == aAzEls[j].ulSatID )
-								{
-									// Config carries MHz as a double; the record carries whole Hz.
-									PassRecord.ulDownFrequencyHz = EMSDBF_HZ_FROM_MHZ( (*pActiveSatVector)[s].fFrequency );
-									PassRecord.wPolarization  = ( (*pActiveSatVector)[s].szPolarisation == "RHCP" ) ? 1 : 0;
-									break;
-								}
-							}
-
-							PassRecord.fAzimuth        = (float) aAzEls[j].degSatAzimuth;
-							PassRecord.fElevation      = (float) aAzEls[j].degSatElevation;
-							PassRecord.fPlateAzimuth   = (float) aAzEls[j].degPlateAzimuth;
-							PassRecord.fPlateElevation = (float) aAzEls[j].degPlateElevation;
-							PassRecord.wPlateID		   = wPlateId;
-							memcpy( &PassRecord.timeCoord, &aAzEls[j].timeCoord, sizeof(EMSTIMECOORD) );
-
-							// RR the number of channels is one more than the number of cells
-							for ( ULONG k = 0; k < m_vectPlates[nPlate].wCellNumber + 1; k++ )
-							{
-								float fPhaseAngle = atan2( aAzEls[j].acmplxPhase[k].im, aAzEls[j].acmplxPhase[k].re );
-								PassRecord.fPhase[k] = fPhaseAngle * c_dRadToDeg;
-							}
-
-							// Check time for Reference Beacon
-										
-							bOK = m_oDMgr.CheckRefBeacon( &PassRecord );
-							if (bOK )
-							{
-
-								refPosition  = oCoord.ToEarthFixed( PassRecord.RefLocation );
-								sitePosition = oCoord.ToEarthFixed( siteLocation.locnAntenna );
-							    
-								bool bEarthFixed = true;
-								hr = pActivePA->GetSatelliteVectorEF( timeNow,  PassRecord.ulSatID, &timeCoord );
-								
-								// Check Reference Beacon visibibility
-								vDiff = CEMSVector::Sub( timeCoord.coord.radius, refPosition);
-								vDiff =	CEMSVector::Normalize(vDiff);
-								vTemp = CEMSVector::Normalize(refPosition);
-								fCosElevation = CEMSVector::DotProduct(vDiff,vTemp);
-								PassRecord.fBeaconElevation = asin(fCosElevation) * c_dRadToDeg;
-
-								if( PassRecord.fBeaconElevation > 0.0 )
-								{
-									timeCoord.coordSystem = COORDSYS_EarthFixed;
-									hr = CEMSRangeRate::Calculate( refPosition, &timeCoord, 1, &UPRangeRate );
-									hr = CEMSRangeRate::Calculate( sitePosition, &timeCoord, 1, &DOWNRangeRate );
-
-									PassRecord.fTOA = (UPRangeRate.fRange + DOWNRangeRate.fRange) / c_dVelocityOfLight;
-
-									double dV = DOWNRangeRate.fRangeRate / c_dVelocityOfLight;
-
-									//fUpDoppler = (PassRecord.fRefTxFrequency + 406.0e6) * UPRangeRate.fRangeRate / c_dVelocityOfLight;
-									double dNominalUpFreq = (double)PassRecord.fRefTxFrequency + 406.0e6;
-									fUpDoppler = (dNominalUpFreq / (1.0 + UPRangeRate.fRangeRate / c_dVelocityOfLight) - dNominalUpFreq);
-
-									pActivePA->GetConstellation( PassRecord.ulSatID, &dWaveLength, &dConstellationFrequency );
-			
-									fDownFrequency = dConstellationFrequency + (double)(PassRecord.fRefTxFrequency -50000.0 + fUpDoppler); 
-									
-									fDownDoppler = -(1.0 - sqrt( (1.0-dV)/(1.0+dV) )) * fDownFrequency;
-						
-									PassRecord.fFOA = PassRecord.fRefTxFrequency + fDownDoppler + fUpDoppler;
-
-								}
-								else
-								{
-									// Beacon is below this satellite's horizon, so there is no
-									// FOA or TOA to compute. CheckRefBeacon has already stamped
-									// the beacon id, message, location and transmit frequency
-									// into the record, and leaving them there publishes a
-									// beacon with fFOA and fTOA still at zero -- indistinguishable
-									// downstream from a measured zero. Put the record back into
-									// the "no beacon this second" state instead. fBeaconElevation
-									// is deliberately left as computed: it is what says why the
-									// beacon was dropped.
-									CEMSDBFDataMgr::ClearRefBeacon( &PassRecord );
-								}
-							}
-							hr = m_oDMgr.WritePassSchedule( PassRecord, szCombinerIP, bTestSun, szActiveConstellation );
-						}
-					}
-
-				}
-
-				irec++;
-
-				timeNow.intTime += c_iNanoSecsPerSec;
-			}  //End while
-
-			m_oDMgr.Reset(); //Close the last hour file descriptors
-
-		} //End Loop for Combiner boards
-
-	}  //End Loop for plates
+	FILE* lpTrace = cfg.OpenTraceLog();
+	if ( lpTrace )
+	{
+		char szEnd[32] = "";
+		_FormatTime( endTime, szEnd, sizeof(szEnd) );
+		fprintf( lpTrace, "Pass schedule generation finished (through %s)\n", szEnd );
+		fclose( lpTrace );
+	}
 }
 
 

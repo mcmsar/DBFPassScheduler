@@ -84,6 +84,7 @@ private: // data
 	FILE 					*m_lpPassFileCSV;
 
 	int						m_nCurrentHour;
+	int						m_nBinHour;		// hour m_lpPassFileBIN was opened for, -1 when none
 	WORD					m_wCellNumber;
 
 	EMSTIME					m_TimeStart;

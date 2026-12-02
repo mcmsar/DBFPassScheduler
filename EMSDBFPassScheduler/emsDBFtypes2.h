@@ -60,7 +60,7 @@
 // Because it dimensions fixed arrays this cannot be read from XML. The RUNTIME
 // count is CDBFPSConfig::MaxSatellites(), settable via <MaxSatellites> in
 // DBFPSConfig.xml and clamped to this capacity.
-#define DBF_MAX_SATELLITES  (5)		// maximum number of DBF tracked satellites per face
+#define DBF_MAX_SATELLITES  (12)	// maximum number of DBF tracked satellites per face
 
 typedef struct tagEMSDBFAZEL
 {
@@ -207,6 +207,23 @@ typedef struct _tagEMSDBFPASSRECORD2
 }	EMSDBFPASSRECORD2;
 
 typedef struct _tagEMSDBFPASSRECORD2 __RPC_FAR *LPEMSDBFPASSRECORD2;
+
+// wProcessID value marking a NULL-ONLY record: a satellite this combiner can see
+// but that another plate's combiner owns this second (multi-plate arbitration in
+// the scheduler). The collector must not form a beam on it -- only add its
+// direction to the nulling constraints -- so it does not leak into this plate's
+// beams and come out as a duplicate detection under another satellite's ID.
+//
+// The collector currently ignores wProcessID, so the scheduler writes these only
+// when <WriteNullOnlyRecords> is on in DBFPSConfig.xml. Turn that on only after
+// every collector reading the files checks for this value (the collector's copy
+// of this header must define it identically). Records carrying it are always
+// written after the owned records for the same second.
+//
+// It reuses an existing field, so EMSDBFPASSRECORD2 stays 320 bytes (see the
+// wire-format note above). The ordinary values are 0..2; the high bit keeps it
+// clear of any of them.
+#define DBF_PASSREC_NULL_ONLY	((WORD)0x8000)
 
 typedef struct _tagEMSDBFPASSRECORDS2
 {
